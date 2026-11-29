@@ -1,5 +1,5 @@
 # mostasks
-
+## COMPLETELY AI GENERATED
 A keyboard-driven terminal app for studying: a task list organised in folders, a daily plan, a pomodoro timer, study-time stats with streaks, and built-in lofi radio.
 
 ```
