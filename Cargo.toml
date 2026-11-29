@@ -1,0 +1,19 @@
+[package]
+name = "mostasks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A keyboard-driven TUI task list with a built-in pomodoro timer and study statistics"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+lto = true
+strip = true
