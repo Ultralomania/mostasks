@@ -17,7 +17,7 @@ A keyboard-driven terminal app for studying: a task list organised in folders, a
 ╭ folders ───────────────────────────────── 4 open · 0 done ╮│            ▶ Learn cuts #LP/Prolog            │
 │   ▾ LP  2                                             50m ││                due 25/12 14:00                │
 │     ▾ Haskell  1                                      50m ││                                               │
-│       ○ Haskell monads                                    ││          p pause  s skip  c config            │
+│       ○ Haskell monads                                    ││    p pause  s skip  +/- 1 min  c config       │
 │     ▾ Prolog  1                                           ││                                               │
 │       ▶ Learn cuts ★                      due 25/12 14:00 │╰───────────────────────────────────────────────╯
 │   ▾ Math  1                                        1h 23m │╭ study time ───────────────────── t  by folder ╮
@@ -28,7 +28,7 @@ A keyboard-driven terminal app for studying: a task list organised in folders, a
 │                                                           ││                         Mo Tu We Th Fr Sa Su  │
 │                                                           │╰───────────────────────────────────────────────╯
 │                                                           │╭ radio ──────────────────────────────── ● live ╮
-│                                                           ││ ▄▃▂▁▇ Lofi Hip Hop · laut.fm                  │
+│                                                           ││ ▅▂▆▃▇ Lofi Hip Hop · laut.fm                  │
 │                                                           ││ ♪ Kupla - Owls of the Night                   │
 │                                                           ││ vol ▮▮▮▮▮▮▯▯▯▯  60%                r stations │
 ╰───────────────────────────────────────── v  see all tasks ╯╰───────────────────────────────────────────────╯
@@ -40,9 +40,9 @@ A keyboard-driven terminal app for studying: a task list organised in folders, a
 - **Today list.** Pick the tasks you want to do today and put them in your own order. At midnight, finished tasks drop off and unfinished ones carry over.
 - **All tasks view.** Switch the folder tree to a flat list of every task with one key.
 - **Deadlines (optional).** For example `25/12 14:00`. They turn yellow, then orange, then red as the deadline gets closer or passes.
-- **Pomodoro timer.** Focus, short break and long break. Finishing or switching tasks pauses or continues the current pomodoro instead of resetting it.
+- **Pomodoro timer.** Focus, short break and long break, with a chime and a desktop notification when a session or break ends. Finishing or switching tasks pauses or continues the current pomodoro instead of resetting it.
 - **Study stats.** Time for today, this week and lifetime, a weekly chart, and a streak with a daily goal you choose. There's also a per-folder breakdown (today, week, total).
-- **Radio.** Lofi and chill internet radio stations, played in the background through `mpv`.
+- **Radio.** Lofi and chill radio stations, plus your own YouTube playlists, videos and livestreams, played in the background through `mpv`.
 - **No setup.** Everything is saved to a single JSON file, with no account and no server.
 
 ## Install
@@ -67,7 +67,7 @@ sudo pacman -S mpv          # Arch
 brew install mpv            # macOS
 ```
 
-The **Lofi Girl (YouTube)** station also needs an up-to-date [yt-dlp](https://github.com/yt-dlp/yt-dlp). Distro packages are often too old; `pipx install yt-dlp` gets the latest. All the other stations are plain internet radio and only need mpv.
+YouTube (the Lofi Girl station and your own playlists) works without any extra setup. The first time you play something from YouTube, mostasks downloads its own copy of the latest [yt-dlp](https://github.com/yt-dlp/yt-dlp) (a few MB) next to its data file, and it keeps that copy up to date every few days. That's needed because the yt-dlp in most distros is too old for YouTube. Your system's yt-dlp isn't touched. The download needs `curl` or `wget`.
 
 ### Portable build
 
@@ -114,12 +114,15 @@ Linear algebra homework #Math #uni
 |---|---|
 | `p` | Play / pause. With nothing active, starts the selected task (or the first unfinished one in Today). |
 | `s` | Skip to the next phase |
-| `c` | Config: session lengths, streak goal, auto-start, bell, desktop notifications, show or hide completed tasks |
+| `+` / `-` | Add / remove a minute (also works before starting, to change the first session's length) |
+| `c` | Config: session lengths, streak goal, auto-start, sound, desktop notifications, show or hide completed tasks |
 | `t` | Study time by folder |
-| `r` | Radio stations: `⏎` play/stop, `←` `→` volume |
+| `r` | Radio stations: `⏎` play/stop, `←` `→` volume, `a` add, `e` edit, `d` delete, `n` next song (YouTube) |
 | `q` | Quit |
 
 **Streak.** A day counts towards your streak once you've studied for at least the *streak goal* (set in config, default 30 minutes; 0 means any amount of study counts). Today never breaks your streak while it's still in progress.
+
+**Sounds.** When a focus session ends you hear a rising chime, and when a break ends, a "ding-ding". The app generates the sounds itself (no sound files needed) and plays them with `paplay`, `pw-play` or `aplay`, whichever is installed. Turn them off with *Sound* in config; switching it back on plays a preview.
 
 **Pomodoro and tasks.** Marking the active task done pauses the timer and keeps the time left. Starting another task picks up where it left off, and so does switching tasks mid-session. Study time is always counted to the task you were actually working on.
 
@@ -140,17 +143,15 @@ MOSTASKS_DATA=~/Dropbox/mostasks.json mostasks
 
 The file is written atomically, and if it can't be read the app refuses to start rather than overwrite it.
 
-### Custom radio stations
+### Your own stations and playlists
 
-Edit the `stations` list in the data file (while mostasks isn't running):
+Press `r`, then `a`, and paste a link:
 
-```json
-"stations": [
-  { "name": "My station", "url": "https://example.com/stream.mp3" }
-]
-```
+- a YouTube **playlist** (`youtube.com/playlist?list=…`, or a video link that contains `&list=…`). It plays the whole list, loops it, and `n` skips to the next song;
+- a YouTube **video** or **livestream**;
+- any internet radio **stream URL** (anything mpv can play).
 
-Anything mpv can play works: direct streams, playlists, and YouTube links (with yt-dlp).
+The name is optional. If you leave it empty, the station gets a name automatically, and you can rename it later with `e`. Delete stations you don't like with `d`, including the built-in ones. They're saved in the data file under `"stations"`.
 
 ## Development
 
@@ -158,6 +159,7 @@ Anything mpv can play works: direct streams, playlists, and YouTube links (with 
 cargo run              # run from source
 cargo test             # run the tests
 cargo test preview -- --ignored --nocapture   # print rendered screens to the terminal
+MPV_HOME=<dir with mpv.conf containing ao=null> cargo test live -- --ignored --nocapture   # real streams, silent
 ```
 
 | File | Contents |
@@ -166,4 +168,6 @@ cargo test preview -- --ignored --nocapture   # print rendered screens to the te
 | `src/app.rs` | App state, key handling, timer logic |
 | `src/ui.rs` | Drawing with [ratatui](https://ratatui.rs) |
 | `src/radio.rs` | Controls a background `mpv` over its JSON IPC socket |
+| `src/ytdlp.rs` | Downloads and updates the private yt-dlp copy used for YouTube |
+| `src/sound.rs` | Generates and plays the end-of-session chimes, and sends desktop notifications |
 | `src/input.rs` | The single-line text editor used in forms |

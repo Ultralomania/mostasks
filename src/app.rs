@@ -1,7 +1,5 @@
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate};
@@ -11,6 +9,7 @@ use ratatui::widgets::ListState;
 use crate::input::Input;
 use crate::model::{self, Data, Session, Task};
 use crate::radio::Radio;
+use crate::sound::{self, Chime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -56,6 +55,18 @@ pub enum FormKind {
     AddTask { today: bool },
     EditTask(u64),
     RenameFolder(String),
+    AddStation,
+    EditStation(usize),
+}
+
+impl FormKind {
+    pub fn is_task(&self) -> bool {
+        matches!(self, FormKind::AddTask { .. } | FormKind::EditTask(_))
+    }
+
+    pub fn is_station(&self) -> bool {
+        matches!(self, FormKind::AddStation | FormKind::EditStation(_))
+    }
 }
 
 /// The add/edit popup: field 0 is the title (or folder name), field 1 the deadline.
@@ -121,10 +132,13 @@ pub struct App {
     pub stats_scroll: u16,
     /// A Today task picked up with `m`; arrows move it until it's dropped.
     pub grabbing: bool,
+    /// Station index waiting for a y/n delete confirmation in the radio picker.
+    pub radio_confirm: Option<usize>,
 }
 
 impl App {
     pub fn new(data: Data, path: PathBuf) -> Self {
+        let yt_dir = path.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let length = data.settings.work_min as f64 * 60.0;
         let now = Instant::now();
         let mut app = Self {
@@ -151,13 +165,17 @@ impl App {
             settings_sel: 0,
             quit: false,
             completion: None,
-            radio: Radio::new("mpv"),
+            radio: Radio::new("mpv", &yt_dir),
             radio_sel: 0,
             stats_scroll: 0,
             grabbing: false,
+            radio_confirm: None,
         };
-        if app.data.stations.is_empty() {
-            app.data.stations = model::default_stations();
+        if !app.data.stations_seeded {
+            if app.data.stations.is_empty() {
+                app.data.stations = model::default_stations();
+            }
+            app.data.stations_seeded = true;
         }
         let tasks = &app.data.tasks;
         app.data.today.retain(|id| tasks.iter().any(|t| t.id == *id));
@@ -499,31 +517,45 @@ impl App {
         let prev = self.timer.phase;
         self.set_phase(next, auto);
         if natural {
-            let msg = match prev {
-                Phase::Work => format!("Focus session done! Time for a {}.", next.label().to_lowercase()),
-                _ => "Break is over — back to work!".to_string(),
+            let (chime, msg) = match prev {
+                Phase::Work => (
+                    Chime::FocusDone,
+                    format!("Focus session done! Time for a {}.", next.label().to_lowercase()),
+                ),
+                _ => (Chime::BreakOver, "Break is over — back to work!".to_string()),
             };
-            self.alert(&msg);
+            self.alert(chime, &msg);
             self.info(msg);
         } else {
             self.info(format!("Skipped to {}", next.label().to_lowercase()));
         }
     }
 
-    fn alert(&self, msg: &str) {
+    fn alert(&self, chime: Chime, msg: &str) {
         if self.data.settings.bell {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(b"\x07");
-            let _ = out.flush();
+            sound::play(chime);
         }
         if self.data.settings.notify {
-            let _ = Command::new("notify-send")
-                .args(["-a", "mostasks", "mostasks", msg])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let title = match chime {
+                Chime::FocusDone => "Focus session done",
+                Chime::BreakOver => "Break is over",
+            };
+            sound::notify(title, msg);
         }
+    }
+
+    /// `+`/`-`: change the time left in the current phase by a minute.
+    fn adjust_time(&mut self, secs: f64) {
+        let t = &mut self.timer;
+        t.remaining = (t.remaining + secs).max(if t.state == TimerState::Idle { 60.0 } else { 1.0 });
+        if t.state == TimerState::Idle {
+            t.length = t.remaining;
+        } else {
+            t.length = t.length.max(t.remaining);
+        }
+        let left = t.remaining.ceil() as u64;
+        let sign = if secs > 0.0 { "+1" } else { "−1" };
+        self.info(format!("{sign} min · {:02}:{:02} left", left / 60, left % 60));
     }
 
     fn start_task(&mut self, id: u64) {
@@ -542,8 +574,9 @@ impl App {
         self.timer.pending_date = Local::now().date_naive();
         self.timer.task = Some(id);
         self.timer.last_flush = Instant::now();
-        // A focus session in progress (running or paused) carries over to the new task.
-        if self.timer.phase == Phase::Work && self.timer.state != TimerState::Idle {
+        // A focus session in progress (running, paused, or adjusted with +/- before
+        // starting) carries over to the new task.
+        if self.timer.phase == Phase::Work {
             self.timer.state = TimerState::Running;
             self.timer.last_tick = Instant::now();
         } else {
@@ -710,9 +743,10 @@ impl App {
     }
 
     fn close_form(&mut self) {
+        let station = self.form.as_ref().is_some_and(|f| f.kind.is_station());
         self.form = None;
         self.completion = None;
-        self.mode = Mode::Normal;
+        self.mode = if station { Mode::Radio } else { Mode::Normal };
     }
 
     fn submit_form(&mut self) {
@@ -781,6 +815,32 @@ impl App {
                 self.save();
                 self.reselect(prev);
             }
+            FormKind::AddStation | FormKind::EditStation(_) => {
+                let url = dl_text;
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    if let Some(f) = self.form.as_mut() {
+                        f.active = 1;
+                    }
+                    return self.form_error("Paste a link starting with http:// or https://");
+                }
+                let name = text.trim();
+                let name = if name.is_empty() { model::station_name_from_url(&url) } else { name.to_string() };
+                let st = model::Station { name: name.clone(), url };
+                match kind {
+                    FormKind::EditStation(i) if i < self.data.stations.len() => {
+                        self.data.stations[i] = st;
+                        self.radio_sel = i;
+                        self.info(format!("Saved '{name}'"));
+                    }
+                    _ => {
+                        self.data.stations.push(st);
+                        self.radio_sel = self.data.stations.len() - 1;
+                        self.info(format!("Added '{name}' — press ⏎ to play it"));
+                    }
+                }
+                self.close_form();
+                self.save();
+            }
             FormKind::RenameFolder(old) => {
                 let Some(new) = model::normalize_tag(&text) else {
                     return self.form_error("Folder needs a name");
@@ -815,7 +875,7 @@ impl App {
 
     pub fn tag_candidates(&self) -> Vec<String> {
         let Some(form) = &self.form else { return Vec::new() };
-        if form.active != 0 || matches!(form.kind, FormKind::RenameFolder(_)) {
+        if form.active != 0 || !form.kind.is_task() {
             return Vec::new();
         }
         let partial = match &self.completion {
@@ -934,6 +994,8 @@ impl App {
             }
             KeyCode::Char('p') => self.play_pause(),
             KeyCode::Char('s') => self.skip(),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.adjust_time(60.0),
+            KeyCode::Char('-') => self.adjust_time(-60.0),
             KeyCode::Char('c') => self.mode = Mode::Settings,
             KeyCode::Char('t') => {
                 self.stats_scroll = 0;
@@ -1089,7 +1151,12 @@ impl App {
             4 => bump(&mut s.streak_min, 5, 0, 720),
             5 => s.auto_start_breaks = !s.auto_start_breaks,
             6 => s.auto_start_work = !s.auto_start_work,
-            7 => s.bell = !s.bell,
+            7 => {
+                s.bell = !s.bell;
+                if s.bell {
+                    sound::play(Chime::FocusDone); // preview
+                }
+            }
             8 => s.notify = !s.notify,
             9 => s.show_done = !s.show_done,
             _ => {}
@@ -1108,8 +1175,32 @@ impl App {
             app.radio.set_volume(v);
             app.save();
         };
+        if let Some(i) = self.radio_confirm.take() {
+            if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter) && i < n {
+                let st = self.data.stations.remove(i);
+                if self.radio.station.as_ref() == Some(&st) {
+                    self.radio.stop();
+                }
+                self.radio_sel = self.radio_sel.min(self.data.stations.len().saturating_sub(1));
+                self.data.settings.radio_last = self.data.settings.radio_last.min(self.radio_sel);
+                self.info(format!("Deleted '{}'", st.name));
+                self.save();
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('r') => self.mode = Mode::Normal,
+            KeyCode::Char('a') => self.open_form(FormKind::AddStation, String::new(), false, String::new()),
+            KeyCode::Char('e') if n > 0 => {
+                let st = self.data.stations[self.radio_sel].clone();
+                self.open_form(FormKind::EditStation(self.radio_sel), st.name, false, st.url);
+            }
+            KeyCode::Char('d') | KeyCode::Delete if n > 0 => self.radio_confirm = Some(self.radio_sel),
+            KeyCode::Char('n') => {
+                if self.radio.is_on() {
+                    self.radio.next_track();
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') if n > 0 => self.radio_sel = (self.radio_sel + n - 1) % n,
             KeyCode::Down | KeyCode::Char('j') if n > 0 => self.radio_sel = (self.radio_sel + 1) % n,
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => volume(self, -5),
@@ -1127,6 +1218,16 @@ impl App {
             KeyCode::Char('x') | KeyCode::Char('s') => self.radio.stop(),
             _ => {}
         }
+    }
+
+    #[cfg(test)]
+    pub fn save_for_test(&mut self) {
+        self.save();
+    }
+
+    #[cfg(test)]
+    pub fn path_for_test(&self) -> PathBuf {
+        self.path.clone()
     }
 
     pub fn shutdown(&mut self) {

@@ -60,6 +60,16 @@ pub struct Station {
     pub url: String,
 }
 
+/// A name for a station the user didn't name: "YouTube playlist", or the site's host.
+pub fn station_name_from_url(url: &str) -> String {
+    let u = url.to_lowercase();
+    if u.contains("youtube.com/") || u.contains("youtu.be/") {
+        return if u.contains("list=") { "YouTube playlist".into() } else { "YouTube".into() };
+    }
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?', ':']).next().unwrap_or(url);
+    host.trim_start_matches("www.").to_string()
+}
+
 pub fn default_stations() -> Vec<Station> {
     [
         ("Lofi 24/7", "http://usa9.fastcast4u.com/proxy/jamz?mp=/1"),
@@ -110,8 +120,10 @@ pub struct Data {
     /// Folder paths collapsed in the tree view.
     pub collapsed: HashSet<String>,
     pub all_tasks_view: bool,
-    /// Radio stations; edit the data file to add your own.
+    /// Radio stations, starting with the built-in ones; the user can add and delete.
     pub stations: Vec<Station>,
+    /// Set once the built-in stations were added, so deleting them all sticks.
+    pub stations_seeded: bool,
 }
 
 impl Data {

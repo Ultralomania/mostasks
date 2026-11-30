@@ -10,6 +10,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Focus, FormKind, Mode, Phase, Row, TimerState};
+use crate::input::Input;
 use crate::model::{self, Stats, Task};
 use crate::radio::RadioState;
 
@@ -526,6 +527,7 @@ fn draw_timer(f: &mut Frame, app: &App, area: Rect) {
     let mut hint = Vec::new();
     key_hint(&mut hint, "p", if t.state == TimerState::Running { "pause" } else { "play" });
     key_hint(&mut hint, "s", "skip");
+    key_hint(&mut hint, "+/-", "1 min");
     key_hint(&mut hint, "c", "config");
 
     let has_dl = deadline_line.is_some();
@@ -788,6 +790,10 @@ fn draw_radio(f: &mut Frame, app: &App, area: Rect) {
         (Some(t), RadioState::Playing | RadioState::Connecting) => {
             Line::from(Span::styled(format!("♪ {}", truncate(t, w.saturating_sub(2))), Style::default().fg(CYAN)))
         }
+        (None, RadioState::Connecting) if r.preparing() => Line::from(Span::styled(
+            "setting up YouTube support (one-time download)…",
+            Style::default().fg(YELLOW),
+        )),
         (None, RadioState::Connecting) => Line::from(Span::styled("connecting to the stream…", Style::default().fg(DIM))),
         _ => Line::from(""),
     };
@@ -802,13 +808,20 @@ fn draw_radio(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_radio_picker(f: &mut Frame, app: &App) {
     let stations = &app.data.stations;
-    let area = centered(f.area(), 56, stations.len() as u16 + 7);
+    let area = centered(f.area(), 64, stations.len().max(1) as u16 + 7);
     f.render_widget(Clear, area);
     let block = popup_block("radio stations", GREEN);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
     let mut lines = vec![Line::from("")];
+    if stations.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("  No stations — press ", Style::default().fg(DIM)),
+            Span::styled("a", Style::default().fg(ACCENT).bold()),
+            Span::styled(" to add a YouTube playlist or radio link", Style::default().fg(DIM)),
+        ]));
+    }
     for (i, st) in stations.iter().enumerate() {
         let sel = i == app.radio_sel;
         let current = app.radio.is_on() && app.radio.station.as_ref() == Some(st);
@@ -824,11 +837,26 @@ fn draw_radio_picker(f: &mut Frame, app: &App) {
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(volume_bar(app.data.settings.radio_volume, 20)));
+    let mut vol = volume_bar(app.data.settings.radio_volume, 20);
+    if app.radio.is_on() && app.radio.station.as_ref().is_some_and(|s| crate::ytdlp::is_youtube(&s.url)) {
+        vol.push(Span::raw("    "));
+        key_hint(&mut vol, "n", "next song");
+    }
+    lines.push(Line::from(vol));
     let mut keys = Vec::new();
-    key_hint(&mut keys, "⏎", "play/stop");
-    key_hint(&mut keys, "←→", "volume");
-    key_hint(&mut keys, "esc", "close");
+    if let Some(i) = app.radio_confirm {
+        let name = stations.get(i).map(|s| s.name.as_str()).unwrap_or("");
+        keys.push(Span::styled(format!("Delete '{}'? ", truncate(name, 30)), Style::default().fg(RED).bold()));
+        key_hint(&mut keys, "y", "yes");
+        key_hint(&mut keys, "any key", "no");
+    } else {
+        key_hint(&mut keys, "⏎", "play/stop");
+        key_hint(&mut keys, "←→", "vol");
+        key_hint(&mut keys, "a", "add");
+        key_hint(&mut keys, "e", "edit");
+        key_hint(&mut keys, "d", "delete");
+        key_hint(&mut keys, "esc", "close");
+    }
     lines.push(Line::from(keys));
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -917,56 +945,86 @@ fn highlight_tags(text: &str) -> Vec<Span<'static>> {
 
 const LABEL_W: usize = 10;
 
+/// The part of an input that fits in `width` columns, scrolled so the cursor stays visible,
+/// and the cursor's column within it.
+fn visible_input(input: &Input, width: usize) -> (String, u16) {
+    let chars: Vec<char> = input.text.chars().collect();
+    let cw = |c: &char| unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0);
+    let mut start = 0;
+    let before = |start: usize| chars[start..input.cursor].iter().map(cw).sum::<usize>();
+    while start < input.cursor && before(start) + 1 > width {
+        start += 1;
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in &chars[start..] {
+        if w + cw(c) > width {
+            break;
+        }
+        w += cw(c);
+        out.push(*c);
+    }
+    (out, before(start) as u16)
+}
+
 fn draw_form(f: &mut Frame, app: &App) {
     let Some(form) = &app.form else { return };
-    let rename = matches!(form.kind, FormKind::RenameFolder(_));
-    let title = match form.kind {
-        FormKind::AddTask { today: true } => "new task for today",
-        FormKind::AddTask { today: false } => "new task",
-        FormKind::EditTask(_) => "edit task",
-        FormKind::RenameFolder(_) => "rename folder",
+    let single = form.fields.len() == 1;
+    let (title, labels, placeholder): (&str, [&str; 2], &str) = match form.kind {
+        FormKind::AddTask { today: true } => ("new task for today", ["Task", "Deadline"], "optional — dd/mm or dd/mm HH:MM"),
+        FormKind::AddTask { today: false } => ("new task", ["Task", "Deadline"], "optional — dd/mm or dd/mm HH:MM"),
+        FormKind::EditTask(_) => ("edit task", ["Task", "Deadline"], "optional — dd/mm or dd/mm HH:MM"),
+        FormKind::RenameFolder(_) => ("rename folder", ["Folder", ""], ""),
+        FormKind::AddStation => ("add station", ["Name", "Link"], "YouTube playlist / video / live, or a radio stream URL"),
+        FormKind::EditStation(_) => ("edit station", ["Name", "Link"], "YouTube playlist / video / live, or a radio stream URL"),
     };
-    let area = centered(f.area(), (f.area().width * 6 / 10).max(60), if rename { 7 } else { 9 });
+    let area = centered(f.area(), (f.area().width * 6 / 10).max(60), if single { 7 } else { 9 });
     f.render_widget(Clear, area);
     let block = popup_block(title, GREEN);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let field = |i: usize, label: &str, spans: Vec<Span<'static>>| {
+    let avail = (inner.width as usize).saturating_sub(LABEL_W + 2);
+    let mut cursor_x = 0;
+    let mut lines = vec![Line::from("")];
+    for (i, input) in form.fields.iter().enumerate() {
         let active = form.active == i;
+        let (text, cx) = visible_input(input, avail);
+        if active {
+            cursor_x = cx;
+        }
+        let spans = if text.is_empty() && i == 0 && form.kind.is_station() {
+            vec![Span::styled("optional — a name for the list", Style::default().fg(FAINT))]
+        } else if text.is_empty() && i == 1 {
+            vec![Span::styled(placeholder, Style::default().fg(FAINT))]
+        } else if form.kind.is_station() {
+            vec![Span::styled(text, Style::default().fg(FG))]
+        } else {
+            highlight_tags(&text)
+        };
         let mut line = vec![
             Span::styled(
-                format!("{label:<LABEL_W$}"),
+                format!("{:<LABEL_W$}", labels[i]),
                 Style::default().fg(if active { ACCENT } else { DIM }).bold(),
             ),
             Span::styled("❯ ", Style::default().fg(if active { GREEN } else { FAINT }).bold()),
         ];
         line.extend(spans);
-        Line::from(line)
-    };
-
-    let mut lines = vec![Line::from("")];
-    if rename {
-        lines.push(field(0, "Folder", highlight_tags(&form.fields[0].text)));
-    } else {
-        lines.push(field(0, "Task", highlight_tags(&form.fields[0].text)));
-        let dl = &form.fields[1].text;
-        let dl_spans = if dl.is_empty() {
-            vec![Span::styled("optional — dd/mm or dd/mm HH:MM", Style::default().fg(FAINT))]
-        } else {
-            vec![Span::styled(dl.clone(), Style::default().fg(FG))]
-        };
-        lines.push(field(1, "Deadline", dl_spans));
+        lines.push(Line::from(line));
     }
     lines.push(Line::from(""));
 
+    let dim = |t: &'static str| Line::from(Span::styled(t, Style::default().fg(DIM)));
     if let Some(e) = &form.error {
         lines.push(Line::from(Span::styled(e.clone(), Style::default().fg(RED))));
-    } else if rename {
-        lines.push(Line::from(Span::styled(
-            "renames it for every task inside, e.g. LP/Prolog",
-            Style::default().fg(DIM),
-        )));
+    } else if single {
+        lines.push(dim("renames it for every task inside, e.g. LP/Prolog"));
+    } else if form.kind.is_station() {
+        lines.push(dim(if form.active == 0 {
+            "leave empty to name it automatically"
+        } else {
+            "playlists loop and n skips a song · paste with ctrl+shift+v"
+        }));
     } else if form.active == 0 {
         let cands = app.tag_candidates();
         let mut sugg = vec![Span::styled("folders: ", Style::default().fg(DIM))];
@@ -985,24 +1043,22 @@ fn draw_form(f: &mut Frame, app: &App) {
         }
         lines.push(Line::from(sugg));
     } else {
-        lines.push(Line::from(Span::styled(
-            "e.g. 25/12 14:00 · 3/1 · 18:00 (today) · leave empty for none",
-            Style::default().fg(DIM),
-        )));
+        lines.push(dim("e.g. 25/12 14:00 · 3/1 · 18:00 (today) · leave empty for none"));
     }
 
     let mut keys = Vec::new();
     key_hint(&mut keys, "⏎", "save");
     key_hint(&mut keys, "esc", "cancel");
-    if !rename {
+    if !single {
         key_hint(&mut keys, "↑↓", "field");
+    }
+    if form.kind.is_task() {
         key_hint(&mut keys, "tab", "complete #folder");
     }
     lines.push(Line::from(keys));
     f.render_widget(Paragraph::new(lines), inner);
 
-    let input = &form.fields[form.active];
-    let x = inner.x + LABEL_W as u16 + 2 + input.cursor_col();
+    let x = inner.x + LABEL_W as u16 + 2 + cursor_x;
     f.set_cursor_position(Position::new(
         x.min(inner.right().saturating_sub(1)),
         inner.y + 1 + form.active as u16,
@@ -1021,7 +1077,7 @@ fn draw_settings(f: &mut Frame, app: &App) {
         ("Streak goal", streak, true),
         ("Auto-start breaks", onoff(s.auto_start_breaks), false),
         ("Auto-start focus", onoff(s.auto_start_work), false),
-        ("Terminal bell", onoff(s.bell), false),
+        ("Sound", onoff(s.bell), false),
         ("Desktop notification", onoff(s.notify), false),
         ("Show completed tasks", onoff(s.show_done), false),
     ];
@@ -1085,7 +1141,9 @@ mod tests {
     }
 
     fn sample() -> App {
-        let path = std::env::temp_dir().join(format!("mostasks-test-{}.json", std::process::id()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("mostasks-test-{}-{n}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut app = App::new(Data::default(), path);
         app.data.settings.notify = false;
@@ -1215,6 +1273,68 @@ mod tests {
         key(&mut app, KeyCode::Home);
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.data.today[0], ids[2]);
+    }
+
+    #[test]
+    fn plus_minus_adjust_the_timer() {
+        let mut app = sample();
+        let full = app.timer.remaining;
+        keys(&mut app, "++-+");
+        assert_eq!(app.timer.remaining, full + 120.0);
+        // the adjusted length is kept when the session starts
+        app.focus = Focus::Today;
+        app.data.today = vec![app.data.tasks[0].id];
+        app.today_state.select(Some(0));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.timer.state, TimerState::Running);
+        assert!(app.timer.remaining > full + 119.0);
+        keys(&mut app, "-");
+        assert!(app.timer.remaining > full + 59.0 && app.timer.remaining <= full + 60.0);
+        // can't go below a second; the phase then simply ends
+        for _ in 0..60 {
+            keys(&mut app, "-");
+        }
+        assert!(app.timer.remaining >= 1.0);
+    }
+
+    #[test]
+    fn add_edit_delete_stations() {
+        let mut app = sample();
+        let n = app.data.stations.len();
+        assert!(n > 0, "built-in stations are there");
+        keys(&mut app, "r");
+        keys(&mut app, "a");
+        assert_eq!(app.mode, Mode::Form);
+        // a link is required
+        key(&mut app, KeyCode::Enter);
+        assert!(app.form.as_ref().unwrap().error.is_some());
+        assert_eq!(app.form.as_ref().unwrap().active, 1, "cursor jumps to the link field");
+        keys(&mut app, "https://www.youtube.com/playlist?list=PL123");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::Radio, "back in the station list");
+        assert_eq!(app.data.stations.len(), n + 1);
+        assert_eq!(app.data.stations[n].name, "YouTube playlist");
+        assert_eq!(app.radio_sel, n);
+
+        keys(&mut app, "e");
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        keys(&mut app, "My study mix");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.data.stations[n].name, "My study mix");
+
+        // delete a built-in one; "no" keeps it
+        app.radio_sel = 0;
+        keys(&mut app, "dn");
+        assert_eq!(app.data.stations.len(), n + 1);
+        keys(&mut app, "dy");
+        assert_eq!(app.data.stations.len(), n);
+        assert_eq!(app.mode, Mode::Radio);
+
+        // deleting everything sticks: the built-ins don't come back on restart
+        app.data.stations.clear();
+        app.save_for_test();
+        let reloaded = App::new(crate::model::Data::load(&app.path_for_test()).unwrap(), app.path_for_test());
+        assert!(reloaded.data.stations.is_empty());
     }
 
     #[test]

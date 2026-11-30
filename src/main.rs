@@ -2,7 +2,9 @@ mod app;
 mod input;
 mod model;
 mod radio;
+mod sound;
 mod ui;
+mod ytdlp;
 
 use std::time::Duration;
 

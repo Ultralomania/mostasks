@@ -1,5 +1,4 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_width::UnicodeWidthStr;
 
 /// A single-line text editor with readline/helix-insert-mode style bindings.
 #[derive(Default, Clone)]
@@ -26,10 +25,6 @@ impl Input {
 
     fn len(&self) -> usize {
         self.text.chars().count()
-    }
-
-    pub fn cursor_col(&self) -> u16 {
-        self.text[..self.byte_at(self.cursor)].width() as u16
     }
 
     /// Returns true if the key was handled.
