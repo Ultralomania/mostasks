@@ -50,7 +50,7 @@ A keyboard-driven terminal app for studying: a task list organised in folders, a
 You need [Rust](https://rustup.rs) (stable, 1.88 or newer).
 
 ```bash
-git clone https://github.com/<you>/mostasks.git
+git clone https://github.com/Ultralomania/mostasks.git
 cd mostasks
 cargo install --path .
 ```
