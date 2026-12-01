@@ -40,8 +40,9 @@ A keyboard-driven terminal app for studying: a task list organised in folders, a
 - **Today list.** Pick the tasks you want to do today and put them in your own order. At midnight, finished tasks drop off and unfinished ones carry over.
 - **All tasks view.** Switch the folder tree to a flat list of every task with one key.
 - **Deadlines (optional).** For example `25/12 14:00`. They turn yellow, then orange, then red as the deadline gets closer or passes.
-- **Pomodoro timer.** Focus, short break and long break, with a chime and a desktop notification when a session or break ends. Finishing or switching tasks pauses or continues the current pomodoro instead of resetting it.
-- **Study stats.** Time for today, this week and lifetime, a weekly chart, and a streak with a daily goal you choose. There's also a per-folder breakdown (today, week, total).
+- **Pomodoro timer.** Focus, short break and long break, with a chime and a desktop notification when a session or break ends. Finishing or switching tasks pauses or continues the current pomodoro instead of resetting it. Closing and reopening the app doesn't reset it either: it comes back paused where you left it. It only starts fresh when you open the app on a later day. Working past midnight doesn't reset it.
+- **Study stats.** Time for today, this week and lifetime, a weekly chart, and a streak with a daily goal you choose. Press `t` for the full statistics: study time by **month** and by **week** for any year (`←` `→` change the year, all the way back to your first session), plus a per-folder breakdown (today, week, selected year, total).
+- **Clock and battery.** The Today pane's title shows the date, the current time with seconds, and the laptop's battery level (hidden on machines without a battery).
 - **Radio.** Lofi and chill radio stations, plus your own YouTube playlists, videos and livestreams, played in the background through `mpv`.
 - **No setup.** Everything is saved to a single JSON file, with no account and no server.
 
@@ -116,7 +117,7 @@ Linear algebra homework #Math #uni
 | `s` | Skip to the next phase |
 | `+` / `-` | Add / remove a minute (also works before starting, to change the first session's length) |
 | `c` | Config: session lengths, streak goal, auto-start, sound, desktop notifications, show or hide completed tasks |
-| `t` | Study time by folder |
+| `t` | Statistics: `tab` or `1` `2` `3` switch between months, weeks and folders, `←` `→` change the year, `↑` `↓` scroll |
 | `r` | Radio stations: `⏎` play/stop, `←` `→` volume, `a` add, `e` edit, `d` delete, `n` next song (YouTube) |
 | `q` | Quit |
 
@@ -169,5 +170,6 @@ MPV_HOME=<dir with mpv.conf containing ao=null> cargo test live -- --ignored --n
 | `src/ui.rs` | Drawing with [ratatui](https://ratatui.rs) |
 | `src/radio.rs` | Controls a background `mpv` over its JSON IPC socket |
 | `src/ytdlp.rs` | Downloads and updates the private yt-dlp copy used for YouTube |
+| `src/battery.rs` | Reads the battery level from `/sys/class/power_supply` |
 | `src/sound.rs` | Generates and plays the end-of-session chimes, and sends desktop notifications |
 | `src/input.rs` | The single-line text editor used in forms |

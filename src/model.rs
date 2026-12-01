@@ -124,6 +124,7 @@ pub struct Data {
     pub stations: Vec<Station>,
     /// Set once the built-in stations were added, so deleting them all sticks.
     pub stations_seeded: bool,
+    pub timer: Option<TimerSnapshot>,
 }
 
 impl Data {
@@ -295,12 +296,17 @@ pub fn fmt_deadline(dl: NaiveDateTime, now: NaiveDateTime) -> String {
 pub struct Totals {
     pub today: u64,
     pub week: u64,
+    /// Time in the year asked for (see `folder_totals`).
+    pub year: u64,
     pub total: u64,
 }
 
 impl Totals {
-    fn add(&mut self, date: NaiveDate, today: NaiveDate, week_start: NaiveDate, secs: u64) {
+    fn add(&mut self, date: NaiveDate, today: NaiveDate, week_start: NaiveDate, year: i32, secs: u64) {
         self.total += secs;
+        if date.year() == year {
+            self.year += secs;
+        }
         if date >= week_start && date <= today {
             self.week += secs;
         }
@@ -321,7 +327,7 @@ pub struct FolderStat {
 
 /// Study time per folder. Parent folders include their subfolders; a session
 /// counts once per folder even if its task has several tags inside it.
-pub fn folder_totals(data: &Data, live: Option<&Session>, today: NaiveDate) -> HashMap<String, Totals> {
+pub fn folder_totals(data: &Data, live: Option<&Session>, today: NaiveDate, year: i32) -> HashMap<String, Totals> {
     let week_start = today - Duration::days(today.weekday().num_days_from_monday() as i64);
     let mut map: HashMap<String, Totals> = HashMap::new();
     for s in data.sessions.iter().chain(live) {
@@ -333,15 +339,15 @@ pub fn folder_totals(data: &Data, live: Option<&Session>, today: NaiveDate) -> H
             paths.insert(NO_FOLDER.to_string());
         }
         for p in paths {
-            map.entry(p).or_default().add(s.date, today, week_start, s.secs);
+            map.entry(p).or_default().add(s.date, today, week_start, year, s.secs);
         }
     }
     map
 }
 
 /// Folder totals as a tree, biggest first, with "(no folder)" last.
-pub fn folder_stats(data: &Data, live: Option<&Session>, today: NaiveDate) -> Vec<FolderStat> {
-    let map = folder_totals(data, live, today);
+pub fn folder_stats(data: &Data, live: Option<&Session>, today: NaiveDate, year: i32) -> Vec<FolderStat> {
+    let map = folder_totals(data, live, today, year);
     let mut out = Vec::new();
     build_tree(&map, "", 0, &mut out);
     out
@@ -363,6 +369,97 @@ fn build_tree(map: &HashMap<String, Totals>, parent: &str, depth: usize, out: &m
             build_tree(map, path, depth + 1, out);
         }
     }
+}
+
+pub fn daily_totals(data: &Data, live: Option<&Session>) -> HashMap<NaiveDate, u64> {
+    let mut map = HashMap::new();
+    for s in data.sessions.iter().chain(live).filter(|s| s.secs > 0) {
+        *map.entry(s.date).or_default() += s.secs;
+    }
+    map
+}
+
+/// The earliest year with any study time (or `fallback` if there's none).
+pub fn first_year(data: &Data, fallback: i32) -> i32 {
+    data.sessions.iter().map(|s| s.date.year()).min().unwrap_or(fallback).min(fallback)
+}
+
+pub struct WeekStat {
+    /// ISO week number.
+    pub week: u32,
+    pub start: NaiveDate,
+    pub secs: u64,
+    pub days: u32,
+}
+
+pub struct YearStats {
+    pub months: [u64; 12],
+    /// Days with any study time, per month.
+    pub month_days: [u32; 12],
+    pub weeks: Vec<WeekStat>,
+    pub total: u64,
+    pub days_studied: u32,
+    pub best_day: Option<(NaiveDate, u64)>,
+    /// Longest run of days in the year that met the streak goal.
+    pub longest_streak: u32,
+}
+
+pub fn year_stats(data: &Data, live: Option<&Session>, year: i32) -> YearStats {
+    let days = daily_totals(data, live);
+    let mut st = YearStats {
+        months: [0; 12],
+        month_days: [0; 12],
+        weeks: Vec::new(),
+        total: 0,
+        days_studied: 0,
+        best_day: None,
+        longest_streak: 0,
+    };
+    let goal = (data.settings.streak_min as u64 * 60).max(1);
+    let (mut run, mut d) = (0, NaiveDate::from_ymd_opt(year, 1, 1).unwrap());
+    while d.year() == year {
+        let secs = days.get(&d).copied().unwrap_or(0);
+        if secs > 0 {
+            let m = d.month0() as usize;
+            st.months[m] += secs;
+            st.month_days[m] += 1;
+            st.total += secs;
+            st.days_studied += 1;
+            if st.best_day.is_none_or(|(_, b)| secs > b) {
+                st.best_day = Some((d, secs));
+            }
+        }
+        run = if secs >= goal { run + 1 } else { 0 };
+        st.longest_streak = st.longest_streak.max(run);
+        d += Duration::days(1);
+    }
+
+    // ISO weeks: week 1 is the week with the year's first Thursday.
+    let n_weeks = if NaiveDate::from_isoywd_opt(year, 53, chrono::Weekday::Mon).is_some() { 53 } else { 52 };
+    for week in 1..=n_weeks {
+        let start = NaiveDate::from_isoywd_opt(year, week, chrono::Weekday::Mon).unwrap();
+        let (mut secs, mut studied) = (0, 0);
+        for i in 0..7 {
+            let s = days.get(&(start + Duration::days(i))).copied().unwrap_or(0);
+            secs += s;
+            studied += u32::from(s > 0);
+        }
+        st.weeks.push(WeekStat { week, start, secs, days: studied });
+    }
+    st
+}
+
+/// What the pomodoro was doing, saved so it survives closing the app on the same day.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TimerSnapshot {
+    pub date: NaiveDate,
+    pub phase: String,
+    /// "idle", "running" or "paused".
+    pub state: String,
+    pub remaining: f64,
+    pub length: f64,
+    pub cycle_done: u32,
+    pub task: Option<u64>,
 }
 
 pub struct Stats {
@@ -474,7 +571,7 @@ mod tests {
         add(&["LP/Prolog", "LP"], 0, 60);
         add(&["LP/Haskell"], 30, 600);
         add(&[], 0, 5);
-        let st = folder_stats(&data, None, today);
+        let st = folder_stats(&data, None, today, today.year());
         let paths: Vec<&str> = st.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, ["LP", "LP/Haskell", "LP/Prolog", NO_FOLDER]);
         assert_eq!(st[0].totals.total, 660);
@@ -482,6 +579,30 @@ mod tests {
         assert_eq!(st[1].depth, 1);
         assert!(st[2].last_child);
         assert_eq!(st[3].totals.total, 5);
+    }
+
+    #[test]
+    fn year_stats_by_month_and_week() {
+        let mut data = Data::default();
+        data.settings.streak_min = 30;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        for (date, mins) in [(d(2026, 1, 5), 60), (d(2026, 1, 6), 30), (d(2026, 1, 7), 40), (d(2026, 3, 2), 10), (d(2025, 12, 31), 99)] {
+            data.sessions.push(Session { task_id: 1, title: "a".into(), tags: vec![], date, secs: mins * 60 });
+        }
+        let st = year_stats(&data, None, 2026);
+        assert_eq!(st.months[0], 130 * 60);
+        assert_eq!(st.month_days[0], 3);
+        assert_eq!(st.months[2], 600);
+        assert_eq!(st.total, 140 * 60);
+        assert_eq!(st.days_studied, 4);
+        assert_eq!(st.best_day, Some((d(2026, 1, 5), 3600)));
+        assert_eq!(st.longest_streak, 3);
+        assert_eq!(st.weeks.len(), 53); // 2026 has 53 ISO weeks
+        assert_eq!(st.weeks[1].start, d(2026, 1, 5)); // week 2
+        assert_eq!(st.weeks[1].secs, 130 * 60);
+        assert_eq!(st.weeks[1].days, 3);
+        assert_eq!(year_stats(&data, None, 2025).total, 99 * 60);
+        assert_eq!(first_year(&data, 2026), 2025);
     }
 
     #[test]

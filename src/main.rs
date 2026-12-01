@@ -1,4 +1,5 @@
 mod app;
+mod battery;
 mod input;
 mod model;
 mod radio;

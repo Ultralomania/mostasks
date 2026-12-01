@@ -1,4 +1,4 @@
-use chrono::{Local, NaiveDateTime};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Position, Rect},
@@ -9,7 +9,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, FormKind, Mode, Phase, Row, TimerState};
+use crate::app::{App, Focus, FormKind, Mode, Phase, Row, StatsTab, TimerState};
 use crate::input::Input;
 use crate::model::{self, Stats, Task};
 use crate::radio::RadioState;
@@ -55,14 +55,18 @@ fn phase_color(p: Phase) -> Color {
 }
 
 fn panel(title: String, focused: bool) -> Block<'static> {
+    panel_spans(vec![Span::raw(title)], focused)
+}
+
+/// Like `panel`, but the title can have differently styled parts.
+fn panel_spans(mut title: Vec<Span<'static>>, focused: bool) -> Block<'static> {
+    title.insert(0, Span::raw(" "));
+    title.push(Span::raw(" "));
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if focused { ACCENT } else { FAINT }))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default().fg(if focused { ACCENT } else { DIM }).bold(),
-        ))
+        .title(Line::from(title).style(Style::default().fg(if focused { ACCENT } else { DIM }).bold()))
 }
 
 fn key_hint(spans: &mut Vec<Span<'static>>, k: &'static str, d: &'static str) {
@@ -91,7 +95,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Form => draw_form(f, app),
         Mode::Settings => draw_settings(f, app),
         Mode::Radio => draw_radio_picker(f, app),
-        Mode::FolderStats => draw_folder_stats(f, app),
+        Mode::FolderStats => draw_stats_popup(f, app),
         _ => {}
     }
 }
@@ -225,8 +229,22 @@ fn draw_today(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Today;
     let total = app.data.today.len();
     let done = app.data.today.iter().filter(|&&id| app.task(id).is_some_and(|t| t.done)).count();
-    let date = Local::now().format("%a %d %b").to_string();
-    let block = panel(format!("today · {date}"), focused)
+    let now = Local::now();
+    let mut title = vec![Span::raw(format!("today · {} · ", now.format("%a %d %b")))];
+    title.push(Span::styled(now.format("%H:%M:%S").to_string(), Style::default().fg(FG)));
+    if let Some(b) = app.battery {
+        let color = match b.percent {
+            0..=15 if !b.charging => RED,
+            16..=30 if !b.charging => YELLOW,
+            _ => GREEN,
+        };
+        title.push(Span::raw(" · "));
+        title.push(Span::styled(
+            format!("battery {}%{}", b.percent, if b.charging { " charging" } else { "" }),
+            Style::default().fg(color),
+        ));
+    }
+    let block = panel_spans(title, focused)
         .title(
             Line::from(Span::styled(
                 format!(" {done}/{total} done "),
@@ -328,7 +346,7 @@ fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
 
     let width = inner.width as usize;
     let live = app.live_session();
-    let folder_time = model::folder_totals(&app.data, live.as_ref(), Local::now().date_naive());
+    let folder_time = { let t = Local::now().date_naive(); model::folder_totals(&app.data, live.as_ref(), t, t.year()) };
     let selected = app.tree_state.selected();
     let items: Vec<ListItem> = rows
         .iter()
@@ -657,78 +675,206 @@ fn draw_stats(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn draw_folder_stats(f: &mut Frame, app: &mut App) {
+fn bar(value: u64, max: u64, width: usize, color: Color) -> Vec<Span<'static>> {
+    let filled = if value == 0 || max == 0 {
+        0
+    } else {
+        (((value as f64 / max as f64) * width as f64).round() as usize).clamp(1, width)
+    };
+    vec![
+        Span::styled("█".repeat(filled), Style::default().fg(color)),
+        Span::styled("░".repeat(width - filled), Style::default().fg(FAINT)),
+    ]
+}
+
+fn draw_stats_popup(f: &mut Frame, app: &mut App) {
     let live = app.live_session();
-    let stats = model::folder_stats(&app.data, live.as_ref(), Local::now().date_naive());
-    let h = (stats.len().max(1) as u16 + 8).min(f.area().height.saturating_sub(2));
-    let area = centered(f.area(), 72, h);
+    let today = Local::now().date_naive();
+    let year = app.stats_year;
+    let ys = model::year_stats(&app.data, live.as_ref(), year);
+    let first = model::first_year(&app.data, today.year());
+
+    let area = centered(f.area(), 84.min(f.area().width), 30.min(f.area().height));
     f.render_widget(Clear, area);
-    let block = popup_block("time by folder", ACCENT);
+    let block = popup_block("statistics", ACCENT);
     let inner = block.inner(area);
     f.render_widget(block, area);
-
-    let col = 9usize;
-    let bar_w = 10usize;
     let w = inner.width as usize;
-    let name_w = w.saturating_sub(col * 3 + bar_w + 1);
-    let dim_bold = Style::default().fg(DIM).bold();
-    let header = Line::from(vec![
-        Span::styled(format!("{:<name_w$}", "FOLDER"), dim_bold),
-        Span::styled(format!("{:>col$}", "today"), dim_bold),
-        Span::styled(format!("{:>col$}", "week"), dim_bold),
-        Span::styled(format!("{:>col$}", "total"), dim_bold),
-        Span::styled(format!(" {:<bar_w$}", "share"), dim_bold),
-    ]);
+    let dim = Style::default().fg(DIM);
+    let dim_bold = dim.bold();
+
+    // Tabs on the left, the year picker on the right.
+    let mut tabs = Vec::new();
+    for (i, t) in StatsTab::ALL.iter().enumerate() {
+        let style = if *t == app.stats_tab {
+            Style::default().fg(Color::Black).bg(ACCENT).bold()
+        } else {
+            dim
+        };
+        tabs.push(Span::styled(format!(" {} {} ", i + 1, t.label()), style));
+        tabs.push(Span::raw(" "));
+    }
+    let arrow = |on: bool, c: &'static str| Span::styled(c, Style::default().fg(if on { ACCENT } else { FAINT }).bold());
+    let picker = vec![
+        arrow(year > first, "◀ "),
+        Span::styled(year.to_string(), Style::default().fg(FG).bold()),
+        arrow(year < today.year(), " ▶"),
+    ];
+    let used: usize = tabs.iter().map(|s| s.width()).sum::<usize>() + picker.iter().map(|s| s.width()).sum::<usize>();
+    tabs.push(Span::raw(" ".repeat(w.saturating_sub(used))));
+    tabs.extend(picker);
+
+    let avg = if ys.days_studied > 0 { ys.total / ys.days_studied as u64 } else { 0 };
+    let mut summary = vec![
+        Span::styled(model::fmt_duration(ys.total), Style::default().fg(GREEN).bold()),
+        Span::styled(format!(" in {year}"), dim),
+        Span::styled(format!(" · {} days", ys.days_studied), dim),
+        Span::styled(format!(" · avg {}", model::fmt_duration(avg)), dim),
+    ];
+    if let Some((d, secs)) = ys.best_day {
+        summary.push(Span::styled(
+            format!(" · best {} {}", d.format("%d %b"), model::fmt_duration(secs)),
+            dim,
+        ));
+    }
+    if ys.longest_streak > 1 {
+        summary.push(Span::styled(format!(" · streak {}d", ys.longest_streak), dim));
+    }
+
     let sep = Line::from(Span::styled("─".repeat(w), Style::default().fg(FAINT)));
-
-    // Share of all study time, measured against the top-level folders.
-    let grand: u64 = stats.iter().filter(|r| r.depth == 0).map(|r| r.totals.total).sum::<u64>().max(1);
+    let [main_area, keys_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
+    let mut head = vec![Line::from(tabs), Line::from(summary), sep.clone()];
     let mut rows: Vec<Line> = Vec::new();
-    if stats.is_empty() {
-        rows.push(Line::from(Span::styled("Nothing tracked yet — focus on a task to start.", Style::default().fg(DIM))));
-    }
-    // Which ancestor levels still have siblings below, for the tree lines.
-    let mut open_levels: Vec<bool> = Vec::new();
-    for r in &stats {
-        open_levels.truncate(r.depth);
-        let mut prefix = String::new();
-        for &open in open_levels.iter().skip(1) {
-            prefix.push_str(if open { "│ " } else { "  " });
-        }
-        if r.depth > 0 {
-            prefix.push_str(if r.last_child { "└ " } else { "├ " });
-        }
-        open_levels.push(!r.last_child);
+    let mut scroll_to: Option<usize> = None;
 
-        let none = r.path == model::NO_FOLDER;
-        let name = truncate(model::folder_name(&r.path), name_w.saturating_sub(prefix.width() + 1));
-        let pad = name_w.saturating_sub(prefix.width() + name.width());
-        let color = if none { DIM } else { tag_color(&r.path) };
-        let name_style = if r.depth == 0 { Style::default().fg(color).bold() } else { Style::default().fg(color) };
-        let fmt = |s: u64| if s == 0 { "·".to_string() } else { model::fmt_duration(s) };
-        let val = |s: u64, c: Color| Style::default().fg(if s == 0 { FAINT } else { c });
-        let filled = ((r.totals.total as f64 / grand as f64) * bar_w as f64).round() as usize;
-        let filled = filled.clamp(usize::from(r.totals.total > 0), bar_w);
-        rows.push(Line::from(vec![
-            Span::styled(prefix, Style::default().fg(FAINT)),
-            Span::styled(name, name_style),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(format!("{:>col$}", fmt(r.totals.today)), val(r.totals.today, ACCENT)),
-            Span::styled(format!("{:>col$}", fmt(r.totals.week)), val(r.totals.week, BLUE)),
-            Span::styled(format!("{:>col$}", fmt(r.totals.total)), val(r.totals.total, FG)),
-            Span::raw(" "),
-            Span::styled("█".repeat(filled), Style::default().fg(color)),
-            Span::styled("░".repeat(bar_w - filled), Style::default().fg(FAINT)),
-        ]));
+    match app.stats_tab {
+        StatsTab::Months => {
+            head.push(Line::from(vec![
+                Span::styled(format!("{:<6}", "MONTH"), dim_bold),
+                Span::styled("TIME PER MONTH", dim_bold),
+            ]));
+            let max = ys.months.iter().copied().max().unwrap_or(0);
+            let bar_w = w.saturating_sub(6 + 9 + 10).clamp(10, 50);
+            for m in 0..12usize {
+                let first_day = NaiveDate::from_ymd_opt(year, m as u32 + 1, 1).unwrap();
+                let future = first_day > today;
+                let current = first_day.year() == today.year() && first_day.month() == today.month();
+                let secs = ys.months[m];
+                let name_style = if current { Style::default().fg(ACCENT).bold() } else if future { Style::default().fg(FAINT) } else { Style::default().fg(FG) };
+                let mut line = vec![Span::styled(format!("{:<6}", first_day.format("%b")), name_style)];
+                line.extend(bar(secs, max, bar_w, if current { ACCENT } else { BLUE }));
+                line.push(Span::styled(
+                    format!("{:>9}", if secs == 0 { "·".to_string() } else { model::fmt_duration(secs) }),
+                    Style::default().fg(if secs == 0 { FAINT } else { FG }),
+                ));
+                if ys.month_days[m] > 0 {
+                    line.push(Span::styled(format!("  {}d", ys.month_days[m]), dim));
+                }
+                rows.push(Line::from(line));
+            }
+        }
+        StatsTab::Weeks => {
+            head.push(Line::from(vec![
+                Span::styled(format!("{:<5}{:<8}", "WEEK", "FROM"), dim_bold),
+                Span::styled("TIME PER WEEK", dim_bold),
+            ]));
+            let max = ys.weeks.iter().map(|w| w.secs).max().unwrap_or(0);
+            let bar_w = w.saturating_sub(13 + 9 + 10).clamp(10, 50);
+            for wk in &ys.weeks {
+                let current = today >= wk.start && today < wk.start + chrono::Duration::days(7);
+                let future = wk.start > today;
+                if current {
+                    scroll_to = Some(rows.len());
+                }
+                let name_style = if current { Style::default().fg(ACCENT).bold() } else if future { Style::default().fg(FAINT) } else { Style::default().fg(FG) };
+                let mut line = vec![
+                    Span::styled(format!("{:<5}", format!("W{:02}", wk.week)), name_style),
+                    Span::styled(format!("{:<8}", wk.start.format("%d %b")), if future { Style::default().fg(FAINT) } else { dim }),
+                ];
+                line.extend(bar(wk.secs, max, bar_w, if current { ACCENT } else { BLUE }));
+                line.push(Span::styled(
+                    format!("{:>9}", if wk.secs == 0 { "·".to_string() } else { model::fmt_duration(wk.secs) }),
+                    Style::default().fg(if wk.secs == 0 { FAINT } else { FG }),
+                ));
+                if wk.days > 0 {
+                    line.push(Span::styled(format!("  {}d", wk.days), dim));
+                }
+                rows.push(Line::from(line));
+            }
+        }
+        StatsTab::Folders => {
+            let stats = model::folder_stats(&app.data, live.as_ref(), today, year);
+            let col = 8usize;
+            let bar_w = 10usize;
+            let name_w = w.saturating_sub(col * 4 + bar_w + 1);
+            let year_label = year.to_string();
+            head.push(Line::from(vec![
+                Span::styled(format!("{:<name_w$}", "FOLDER"), dim_bold),
+                Span::styled(format!("{:>col$}", "today"), dim_bold),
+                Span::styled(format!("{:>col$}", "week"), dim_bold),
+                Span::styled(format!("{:>col$}", year_label), dim_bold),
+                Span::styled(format!("{:>col$}", "total"), dim_bold),
+                Span::styled(format!(" {:<bar_w$}", "share"), dim_bold),
+            ]));
+            let grand: u64 = stats.iter().filter(|r| r.depth == 0).map(|r| r.totals.year).sum::<u64>().max(1);
+            if stats.is_empty() {
+                rows.push(Line::from(Span::styled("Nothing tracked yet — focus on a task to start.", dim)));
+            }
+            let mut open_levels: Vec<bool> = Vec::new();
+            for r in &stats {
+                open_levels.truncate(r.depth);
+                let mut prefix = String::new();
+                for &open in open_levels.iter().skip(1) {
+                    prefix.push_str(if open { "│ " } else { "  " });
+                }
+                if r.depth > 0 {
+                    prefix.push_str(if r.last_child { "└ " } else { "├ " });
+                }
+                open_levels.push(!r.last_child);
+
+                let none = r.path == model::NO_FOLDER;
+                let name = truncate(model::folder_name(&r.path), name_w.saturating_sub(prefix.width() + 1));
+                let pad = name_w.saturating_sub(prefix.width() + name.width());
+                let color = if none { DIM } else { tag_color(&r.path) };
+                let name_style = if r.depth == 0 { Style::default().fg(color).bold() } else { Style::default().fg(color) };
+                let fmt = |s: u64| if s == 0 { "·".to_string() } else { model::fmt_duration(s) };
+                let val = |s: u64, c: Color| Style::default().fg(if s == 0 { FAINT } else { c });
+                let mut line = vec![
+                    Span::styled(prefix, Style::default().fg(FAINT)),
+                    Span::styled(name, name_style),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(format!("{:>col$}", fmt(r.totals.today)), val(r.totals.today, ACCENT)),
+                    Span::styled(format!("{:>col$}", fmt(r.totals.week)), val(r.totals.week, BLUE)),
+                    Span::styled(format!("{:>col$}", fmt(r.totals.year)), val(r.totals.year, GREEN)),
+                    Span::styled(format!("{:>col$}", fmt(r.totals.total)), val(r.totals.total, FG)),
+                    Span::raw(" "),
+                ];
+                line.extend(bar(r.totals.year, grand, bar_w, color));
+                rows.push(Line::from(line));
+            }
+        }
     }
 
-    let [head_area, body_area, keys_area] =
-        Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(2)]).areas(inner);
-    f.render_widget(Paragraph::new(vec![header, sep]), head_area);
-    let max_scroll = rows.len().saturating_sub(body_area.height as usize) as u16;
+    head.push(sep);
+    let head_h = head.len() as u16;
+    let [head_area, body_area] = Layout::vertical([Constraint::Length(head_h), Constraint::Min(0)]).areas(main_area);
+    f.render_widget(Paragraph::new(head), head_area);
+
+    let height = body_area.height as usize;
+    if app.stats_jump {
+        app.stats_jump = false;
+        app.stats_scroll = match (app.stats_tab, scroll_to) {
+            (StatsTab::Weeks, Some(i)) => i.saturating_sub(height / 2) as u16,
+            _ => 0,
+        };
+    }
+    let max_scroll = rows.len().saturating_sub(height) as u16;
     app.stats_scroll = app.stats_scroll.min(max_scroll);
     f.render_widget(Paragraph::new(rows).scroll((app.stats_scroll, 0)), body_area);
+
     let mut keys = Vec::new();
+    key_hint(&mut keys, "←→", "year");
+    key_hint(&mut keys, "tab", "view");
     if max_scroll > 0 {
         key_hint(&mut keys, "↑↓", "scroll");
     }
@@ -1297,6 +1443,94 @@ mod tests {
         assert!(app.timer.remaining >= 1.0);
     }
 
+    fn history(app: &mut App) {
+        let today = Local::now().date_naive();
+        for (days_ago, mins) in [(0, 40), (3, 90), (40, 120), (41, 30), (200, 60), (400, 75), (800, 20)] {
+            app.data.sessions.push(crate::model::Session {
+                task_id: 1,
+                title: "x".into(),
+                tags: vec!["Math".into()],
+                date: today - chrono::Duration::days(days_ago),
+                secs: mins * 60,
+            });
+        }
+    }
+
+    #[test]
+    fn stats_popup_browses_years_months_and_weeks() {
+        let mut app = sample();
+        history(&mut app);
+        let this_year = Local::now().date_naive().year();
+        keys(&mut app, "t");
+        assert_eq!(app.mode, Mode::FolderStats);
+        let months = render(&mut app, 120, 40);
+        assert!(months.contains(&this_year.to_string()) && months.contains("Jan") && months.contains("Dec"));
+        key(&mut app, KeyCode::Right);
+        assert_eq!(app.stats_year, this_year, "can't go past this year");
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.stats_year, this_year - 1);
+        for _ in 0..10 {
+            key(&mut app, KeyCode::Left);
+        }
+        assert_eq!(app.stats_year, this_year - 2, "stops at the first year with data");
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.stats_tab, crate::app::StatsTab::Weeks);
+        assert!(render(&mut app, 120, 40).contains("W01") || render(&mut app, 120, 40).contains("W0"));
+        keys(&mut app, "3");
+        assert!(render(&mut app, 120, 40).contains("Math"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        // reopening goes back to the current year
+        keys(&mut app, "t");
+        assert_eq!(app.stats_year, this_year);
+    }
+
+    #[test]
+    fn stats_weeks_scroll_to_the_current_week() {
+        let mut app = sample();
+        history(&mut app);
+        keys(&mut app, "t2");
+        let out = render(&mut app, 120, 24);
+        let w = Local::now().date_naive().iso_week().week();
+        assert!(out.contains(&format!("W{w:02}")), "current week is visible:\n{out}");
+    }
+
+    #[test]
+    fn running_pomodoro_is_not_reset_by_midnight() {
+        let mut app = sample();
+        let id = app.data.tasks[0].id;
+        app.start_task_for_test(id);
+        app.timer_remaining_for_test(900.0);
+        app.cross_midnight_for_test();
+        app.tick();
+        assert_eq!(app.timer.state, crate::app::TimerState::Running);
+        assert_eq!(app.timer.task, Some(id));
+        assert!(app.timer.remaining < 900.0 && app.timer.remaining > 800.0, "{}", app.timer.remaining);
+        assert_eq!(app.timer.pending_date, Local::now().date_naive());
+    }
+
+    #[test]
+    fn pomodoro_survives_restart_on_the_same_day_only() {
+        let mut app = sample();
+        let id = app.data.tasks[0].id;
+        app.start_task_for_test(id);
+        app.timer_remaining_for_test(600.0);
+        app.save_for_test();
+        let path = app.path_for_test();
+
+        let back = App::new(Data::load(&path).unwrap(), path.clone());
+        assert_eq!(back.timer.task, Some(id));
+        assert_eq!(back.timer.remaining, 600.0);
+        assert_eq!(back.timer.state, crate::app::TimerState::Paused, "a running timer comes back paused");
+
+        // a snapshot from yesterday is ignored
+        let mut data = Data::load(&path).unwrap();
+        data.timer.as_mut().unwrap().date = Local::now().date_naive() - chrono::Duration::days(1);
+        let fresh = App::new(data, path);
+        assert_eq!(fresh.timer.state, crate::app::TimerState::Idle);
+        assert_eq!(fresh.timer.remaining, fresh.timer.length);
+    }
+
     #[test]
     fn add_edit_delete_stations() {
         let mut app = sample();
@@ -1359,6 +1593,14 @@ mod tests {
         keys(&mut app, "jj ");
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::Enter);
+        history(&mut app);
+        keys(&mut app, "t");
+        print!("@@MONTHS\n{}", render(&mut app, 110, 32));
+        keys(&mut app, "h2");
+        print!("@@WEEKS\n{}", render(&mut app, 110, 32));
+        keys(&mut app, "3");
+        print!("@@FOLDERS\n{}", render(&mut app, 110, 32));
+        key(&mut app, KeyCode::Esc);
         print!("{}", render(&mut app, 130, 36));
         key(&mut app, KeyCode::Tab);
         keys(&mut app, "e");

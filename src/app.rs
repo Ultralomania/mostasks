@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 
@@ -24,6 +24,25 @@ impl Phase {
             Phase::Work => "FOCUS",
             Phase::Short => "SHORT BREAK",
             Phase::Long => "LONG BREAK",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StatsTab {
+    Months,
+    Weeks,
+    Folders,
+}
+
+impl StatsTab {
+    pub const ALL: [StatsTab; 3] = [StatsTab::Months, StatsTab::Weeks, StatsTab::Folders];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StatsTab::Months => "Months",
+            StatsTab::Weeks => "Weeks",
+            StatsTab::Folders => "Folders",
         }
     }
 }
@@ -130,6 +149,12 @@ pub struct App {
     pub radio: Radio,
     pub radio_sel: usize,
     pub stats_scroll: u16,
+    pub battery: Option<crate::battery::Battery>,
+    battery_read: Instant,
+    pub stats_tab: StatsTab,
+    pub stats_year: i32,
+    /// Scroll the weeks list to the current week on the next draw.
+    pub stats_jump: bool,
     /// A Today task picked up with `m`; arrows move it until it's dropped.
     pub grabbing: bool,
     /// Station index waiting for a y/n delete confirmation in the radio picker.
@@ -168,6 +193,11 @@ impl App {
             radio: Radio::new("mpv", &yt_dir),
             radio_sel: 0,
             stats_scroll: 0,
+            battery: crate::battery::read(),
+            battery_read: now,
+            stats_tab: StatsTab::Months,
+            stats_year: Local::now().date_naive().year(),
+            stats_jump: false,
             grabbing: false,
             radio_confirm: None,
         };
@@ -179,6 +209,7 @@ impl App {
         }
         let tasks = &app.data.tasks;
         app.data.today.retain(|id| tasks.iter().any(|t| t.id == *id));
+        app.restore_timer();
         app.roll_day();
         if !app.data.today.is_empty() {
             app.focus = Focus::Today;
@@ -200,9 +231,59 @@ impl App {
     }
 
     fn save(&mut self) {
+        self.data.timer = Some(self.snapshot());
         if let Err(e) = self.data.save(&self.path) {
             self.error(format!("save failed: {e}"));
         }
+    }
+
+    fn snapshot(&self) -> model::TimerSnapshot {
+        let t = &self.timer;
+        model::TimerSnapshot {
+            date: Local::now().date_naive(),
+            phase: match t.phase {
+                Phase::Work => "work",
+                Phase::Short => "short",
+                Phase::Long => "long",
+            }
+            .into(),
+            state: match t.state {
+                TimerState::Idle => "idle",
+                TimerState::Running => "running",
+                TimerState::Paused => "paused",
+            }
+            .into(),
+            remaining: t.remaining,
+            length: t.length,
+            cycle_done: t.cycle_done,
+            task: t.task,
+        }
+    }
+
+    /// Brings back the pomodoro from the last run if that was today. A timer that was
+    /// running comes back paused, since nobody was studying while the app was closed.
+    fn restore_timer(&mut self) {
+        let Some(snap) = self.data.timer.clone() else { return };
+        if snap.date != Local::now().date_naive() {
+            return;
+        }
+        let phase = match snap.phase.as_str() {
+            "short" => Phase::Short,
+            "long" => Phase::Long,
+            _ => Phase::Work,
+        };
+        let state = match snap.state.as_str() {
+            "running" | "paused" => TimerState::Paused,
+            _ => TimerState::Idle,
+        };
+        let t = &mut self.timer;
+        t.phase = phase;
+        t.state = state;
+        t.length = snap.length.max(1.0);
+        t.remaining = snap.remaining.clamp(1.0, t.length);
+        t.cycle_done = snap.cycle_done;
+        let tasks = &self.data.tasks;
+        t.task = snap.task.filter(|id| tasks.iter().any(|x| x.id == *id && !x.done));
     }
 
     pub fn phase_len(&self, p: Phase) -> f64 {
@@ -462,6 +543,10 @@ impl App {
         }
         self.roll_day();
         self.radio.tick();
+        if self.battery_read.elapsed() > Duration::from_secs(20) {
+            self.battery = crate::battery::read();
+            self.battery_read = now;
+        }
 
         if self.timer.state != TimerState::Running {
             return;
@@ -948,13 +1033,43 @@ impl App {
             }
             Mode::Settings => self.on_settings(key),
             Mode::Radio => self.on_radio(key),
-            Mode::FolderStats => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => self.stats_scroll = self.stats_scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => self.stats_scroll = self.stats_scroll.saturating_add(1),
-                KeyCode::PageUp => self.stats_scroll = self.stats_scroll.saturating_sub(10),
-                KeyCode::PageDown => self.stats_scroll = self.stats_scroll.saturating_add(10),
-                _ => self.mode = Mode::Normal,
-            },
+            Mode::FolderStats => self.on_stats(key),
+        }
+    }
+
+    fn set_stats_tab(&mut self, tab: StatsTab) {
+        self.stats_tab = tab;
+        self.stats_scroll = 0;
+        self.stats_jump = true;
+    }
+
+    fn on_stats(&mut self, key: KeyEvent) {
+        let this_year = Local::now().date_naive().year();
+        let first = model::first_year(&self.data, this_year);
+        let tabs = StatsTab::ALL;
+        let at = tabs.iter().position(|t| *t == self.stats_tab).unwrap_or(0);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('t') | KeyCode::Enter => self.mode = Mode::Normal,
+            KeyCode::Up | KeyCode::Char('k') => self.stats_scroll = self.stats_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.stats_scroll = self.stats_scroll.saturating_add(1),
+            KeyCode::PageUp => self.stats_scroll = self.stats_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.stats_scroll = self.stats_scroll.saturating_add(10),
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.stats_year = (self.stats_year - 1).max(first);
+                self.stats_scroll = 0;
+                self.stats_jump = true;
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.stats_year = (self.stats_year + 1).min(this_year);
+                self.stats_scroll = 0;
+                self.stats_jump = true;
+            }
+            KeyCode::Tab => self.set_stats_tab(tabs[(at + 1) % tabs.len()]),
+            KeyCode::BackTab => self.set_stats_tab(tabs[(at + tabs.len() - 1) % tabs.len()]),
+            KeyCode::Char('1') => self.set_stats_tab(StatsTab::Months),
+            KeyCode::Char('2') => self.set_stats_tab(StatsTab::Weeks),
+            KeyCode::Char('3') => self.set_stats_tab(StatsTab::Folders),
+            _ => {}
         }
     }
 
@@ -999,6 +1114,8 @@ impl App {
             KeyCode::Char('c') => self.mode = Mode::Settings,
             KeyCode::Char('t') => {
                 self.stats_scroll = 0;
+                self.stats_year = Local::now().date_naive().year();
+                self.stats_jump = true;
                 self.mode = Mode::FolderStats;
             }
             KeyCode::Char('r') => {
@@ -1223,6 +1340,23 @@ impl App {
     #[cfg(test)]
     pub fn save_for_test(&mut self) {
         self.save();
+    }
+
+    #[cfg(test)]
+    pub fn start_task_for_test(&mut self, id: u64) {
+        self.start_task(id);
+    }
+
+    #[cfg(test)]
+    pub fn timer_remaining_for_test(&mut self, secs: f64) {
+        self.timer.remaining = secs;
+    }
+
+    #[cfg(test)]
+    pub fn cross_midnight_for_test(&mut self) {
+        self.timer.pending_date -= chrono::Duration::days(1);
+        self.data.today_date = self.data.today_date.map(|d| d - chrono::Duration::days(1));
+        self.timer.last_tick = Instant::now() - Duration::from_secs(5);
     }
 
     #[cfg(test)]
