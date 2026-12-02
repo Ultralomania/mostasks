@@ -30,18 +30,20 @@ impl Phase {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StatsTab {
-    Months,
+    Days,
     Weeks,
+    Months,
     Folders,
 }
 
 impl StatsTab {
-    pub const ALL: [StatsTab; 3] = [StatsTab::Months, StatsTab::Weeks, StatsTab::Folders];
+    pub const ALL: [StatsTab; 4] = [StatsTab::Days, StatsTab::Weeks, StatsTab::Months, StatsTab::Folders];
 
     pub fn label(self) -> &'static str {
         match self {
-            StatsTab::Months => "Months",
+            StatsTab::Days => "Days",
             StatsTab::Weeks => "Weeks",
+            StatsTab::Months => "Months",
             StatsTab::Folders => "Folders",
         }
     }
@@ -195,7 +197,7 @@ impl App {
             stats_scroll: 0,
             battery: crate::battery::read(),
             battery_read: now,
-            stats_tab: StatsTab::Months,
+            stats_tab: StatsTab::Days,
             stats_year: Local::now().date_naive().year(),
             stats_jump: false,
             grabbing: false,
@@ -1066,9 +1068,10 @@ impl App {
             }
             KeyCode::Tab => self.set_stats_tab(tabs[(at + 1) % tabs.len()]),
             KeyCode::BackTab => self.set_stats_tab(tabs[(at + tabs.len() - 1) % tabs.len()]),
-            KeyCode::Char('1') => self.set_stats_tab(StatsTab::Months),
+            KeyCode::Char('1') => self.set_stats_tab(StatsTab::Days),
             KeyCode::Char('2') => self.set_stats_tab(StatsTab::Weeks),
-            KeyCode::Char('3') => self.set_stats_tab(StatsTab::Folders),
+            KeyCode::Char('3') => self.set_stats_tab(StatsTab::Months),
+            KeyCode::Char('4') => self.set_stats_tab(StatsTab::Folders),
             _ => {}
         }
     }

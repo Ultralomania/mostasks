@@ -41,7 +41,7 @@ A keyboard-driven terminal app for studying: a task list organised in folders, a
 - **All tasks view.** Switch the folder tree to a flat list of every task with one key.
 - **Deadlines (optional).** For example `25/12 14:00`. They turn yellow, then orange, then red as the deadline gets closer or passes.
 - **Pomodoro timer.** Focus, short break and long break, with a chime and a desktop notification when a session or break ends. Finishing or switching tasks pauses or continues the current pomodoro instead of resetting it. Closing and reopening the app doesn't reset it either: it comes back paused where you left it. It only starts fresh when you open the app on a later day. Working past midnight doesn't reset it.
-- **Study stats.** Time for today, this week and lifetime, a weekly chart, and a streak with a daily goal you choose. Press `t` for the full statistics: study time by **month** and by **week** for any year (`←` `→` change the year, all the way back to your first session), plus a per-folder breakdown (today, week, selected year, total).
+- **Study stats.** Time for today, this week and lifetime, a weekly chart, and a streak with a daily goal you choose. Press `t` for the full statistics: study time by **day** (with a ✓ on days that met your streak goal and how far short the others fell), by **week** and by **month** for any year (`←` `→` change the year, all the way back to your first session), plus a per-folder breakdown (today, week, selected year, total).
 - **Clock and battery.** The Today pane's title shows the date, the current time with seconds, and the laptop's battery level (hidden on machines without a battery).
 - **Radio.** Lofi and chill radio stations, plus your own YouTube playlists, videos and livestreams, played in the background through `mpv`.
 - **No setup.** Everything is saved to a single JSON file, with no account and no server.
@@ -117,7 +117,7 @@ Linear algebra homework #Math #uni
 | `s` | Skip to the next phase |
 | `+` / `-` | Add / remove a minute (also works before starting, to change the first session's length) |
 | `c` | Config: session lengths, streak goal, auto-start, sound, desktop notifications, show or hide completed tasks |
-| `t` | Statistics: `tab` or `1` `2` `3` switch between months, weeks and folders, `←` `→` change the year, `↑` `↓` scroll |
+| `t` | Statistics: `tab` or `1`–`4` switch between days, weeks, months and folders, `←` `→` change the year, `↑` `↓` scroll |
 | `r` | Radio stations: `⏎` play/stop, `←` `→` volume, `a` add, `e` edit, `d` delete, `n` next song (YouTube) |
 | `q` | Quit |
 

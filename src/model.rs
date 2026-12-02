@@ -393,6 +393,8 @@ pub struct WeekStat {
 }
 
 pub struct YearStats {
+    /// Every day of the year with its study time, oldest first.
+    pub days: Vec<(NaiveDate, u64)>,
     pub months: [u64; 12],
     /// Days with any study time, per month.
     pub month_days: [u32; 12],
@@ -407,6 +409,7 @@ pub struct YearStats {
 pub fn year_stats(data: &Data, live: Option<&Session>, year: i32) -> YearStats {
     let days = daily_totals(data, live);
     let mut st = YearStats {
+        days: Vec::new(),
         months: [0; 12],
         month_days: [0; 12],
         weeks: Vec::new(),
@@ -419,6 +422,7 @@ pub fn year_stats(data: &Data, live: Option<&Session>, year: i32) -> YearStats {
     let (mut run, mut d) = (0, NaiveDate::from_ymd_opt(year, 1, 1).unwrap());
     while d.year() == year {
         let secs = days.get(&d).copied().unwrap_or(0);
+        st.days.push((d, secs));
         if secs > 0 {
             let m = d.month0() as usize;
             st.months[m] += secs;

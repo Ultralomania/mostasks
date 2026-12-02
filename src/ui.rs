@@ -748,6 +748,42 @@ fn draw_stats_popup(f: &mut Frame, app: &mut App) {
     let mut scroll_to: Option<usize> = None;
 
     match app.stats_tab {
+        StatsTab::Days => {
+            let goal = app.data.settings.streak_min as u64 * 60;
+            head.push(Line::from(vec![
+                Span::styled(format!("{:<12}", "DAY"), dim_bold),
+                Span::styled(format!("TIME PER DAY  (goal {})", model::fmt_duration(goal)), dim_bold),
+            ]));
+            let past: Vec<&(NaiveDate, u64)> = ys.days.iter().filter(|(d, _)| *d <= today).rev().collect();
+            let max = past.iter().map(|(_, s)| *s).max().unwrap_or(0).max(goal);
+            let bar_w = w.saturating_sub(12 + 9 + 25).clamp(10, 50);
+            for (d, secs) in past {
+                let (d, secs) = (*d, *secs);
+                let is_today = d == today;
+                let met = goal > 0 && secs >= goal;
+                let name_style = if is_today { Style::default().fg(ACCENT).bold() } else if secs == 0 { Style::default().fg(FAINT) } else { Style::default().fg(FG) };
+                let mut line = vec![Span::styled(format!("{:<12}", d.format("%a %d %b")), name_style)];
+                line.extend(bar(secs, max, bar_w, if met { GREEN } else if is_today { ACCENT } else { BLUE }));
+                line.push(Span::styled(
+                    format!("{:>9}", if secs == 0 { "·".to_string() } else { model::fmt_duration(secs) }),
+                    Style::default().fg(if secs == 0 { FAINT } else { FG }),
+                ));
+                if met {
+                    line.push(Span::styled("  ✓ goal", Style::default().fg(GREEN)));
+                } else if secs > 0 && goal > 0 {
+                    line.push(Span::styled(
+                        format!("  {} short", model::fmt_duration(goal - secs)),
+                        Style::default().fg(if is_today { DIM } else { YELLOW }),
+                    ));
+                }
+                if is_today {
+                    line.push(Span::styled("  today", dim));
+                } else if d == today - chrono::Duration::days(1) {
+                    line.push(Span::styled("  yesterday", dim));
+                }
+                rows.push(Line::from(line));
+            }
+        }
         StatsTab::Months => {
             head.push(Line::from(vec![
                 Span::styled(format!("{:<6}", "MONTH"), dim_bold),
@@ -1445,7 +1481,7 @@ mod tests {
 
     fn history(app: &mut App) {
         let today = Local::now().date_naive();
-        for (days_ago, mins) in [(0, 40), (3, 90), (40, 120), (41, 30), (200, 60), (400, 75), (800, 20)] {
+        for (days_ago, mins) in [(0, 40), (1, 221), (3, 90), (40, 120), (41, 30), (200, 60), (400, 75), (800, 20)] {
             app.data.sessions.push(crate::model::Session {
                 task_id: 1,
                 title: "x".into(),
@@ -1460,9 +1496,15 @@ mod tests {
     fn stats_popup_browses_years_months_and_weeks() {
         let mut app = sample();
         history(&mut app);
+        app.data.settings.streak_min = 240;
         let this_year = Local::now().date_naive().year();
         keys(&mut app, "t");
         assert_eq!(app.mode, Mode::FolderStats);
+        assert_eq!(app.stats_tab, crate::app::StatsTab::Days);
+        let days = render(&mut app, 120, 40);
+        assert!(days.contains("today") && days.contains("yesterday"), "{days}");
+        assert!(days.contains("short"), "days under the goal show how far off they were");
+        keys(&mut app, "3");
         let months = render(&mut app, 120, 40);
         assert!(months.contains(&this_year.to_string()) && months.contains("Jan") && months.contains("Dec"));
         key(&mut app, KeyCode::Right);
@@ -1473,10 +1515,10 @@ mod tests {
             key(&mut app, KeyCode::Left);
         }
         assert_eq!(app.stats_year, this_year - 2, "stops at the first year with data");
-        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::BackTab);
         assert_eq!(app.stats_tab, crate::app::StatsTab::Weeks);
-        assert!(render(&mut app, 120, 40).contains("W01") || render(&mut app, 120, 40).contains("W0"));
-        keys(&mut app, "3");
+        assert!(render(&mut app, 120, 40).contains("W0"));
+        keys(&mut app, "4");
         assert!(render(&mut app, 120, 40).contains("Math"));
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.mode, Mode::Normal);
@@ -1595,10 +1637,12 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         history(&mut app);
         keys(&mut app, "t");
+        print!("@@DAYS\n{}", render(&mut app, 110, 32));
+        keys(&mut app, "3");
         print!("@@MONTHS\n{}", render(&mut app, 110, 32));
         keys(&mut app, "h2");
         print!("@@WEEKS\n{}", render(&mut app, 110, 32));
-        keys(&mut app, "3");
+        keys(&mut app, "4");
         print!("@@FOLDERS\n{}", render(&mut app, 110, 32));
         key(&mut app, KeyCode::Esc);
         print!("{}", render(&mut app, 130, 36));
